@@ -9,7 +9,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -24,6 +24,23 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Check out Pages repository
+        uses: actions/checkout@v4
+
+      - name: Remove previously committed generated site files
+        run: |
+          set -euo pipefail
+          if [ -d terrain ]; then
+            rm -rf terrain
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A terrain
+            git commit -m "Stop tracking generated Terrain Passes site files"
+            git push
+          else
+            echo "No committed terrain/ directory to remove."
+          fi
+
       - name: Download build artifact from private source repository
         uses: actions/download-artifact@v4
         with:
