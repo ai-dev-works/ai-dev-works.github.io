@@ -1,0 +1,279 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Terrain passes</title>
+<meta name="claude:search" content="A GPU terrain generator: an image runs through Perlin noise and iterative snow passes, shown as a shaded 3D heightfield. Change each pass’s parameters and orbit the result.">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#e7ecf1;--panel:#f8fafc;--ink:#1d2a38;--line:#c3ceda;--acc:#2f6db0;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+@media(prefers-color-scheme:dark){:root{--bg:#141c26;--panel:#1c2633;--ink:#dde6ef;--line:#344456;--acc:#7fb4ea;color-scheme:dark}}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:13px Archivo,system-ui,sans-serif}
+body{display:flex}
+main{flex:1;position:relative;min-width:0;min-height:0}
+canvas{width:100%;height:100%;display:block;touch-action:none}
+#st{position:absolute;left:12px;bottom:10px}
+aside{width:280px;overflow:auto;background:var(--panel);border-left:1px solid var(--line);padding:4px 14px}
+section{border-bottom:1px solid var(--line);padding:10px 0}
+h2{font-size:15px;margin:0 0 6px;display:flex;justify-content:space-between}
+label{display:grid;grid-template-columns:88px 1fr 46px;gap:6px;align-items:center;margin:5px 0}
+input[type=range]{width:100%;accent-color:var(--acc)}
+select,input[type=color]{grid-column:2/4;background:var(--panel);color:var(--ink)}
+output{text-align:right;font-variant-numeric:tabular-nums}
+@media(max-width:700px){body{flex-direction:column}main{flex:0 0 55%}aside{flex:1;width:auto;border:0}}
+</style>
+<main><canvas id="c"></canvas><div id="st"></div></main><aside id="ui"></aside>
+<script>
+const cv=document.getElementById('c'),st=document.getElementById('st'),gl=cv.getContext('webgl2');
+if(!gl||!gl.getExtension('EXT_color_buffer_float')){st.textContent='This needs WebGL2 with float render targets.';throw 0}
+
+const P={
+ image:{res:512,base:0},
+ noise:{on:1,scale:3,oct:8,rough:.5,lac:2,amp:.3,seed:1},
+ snow:{on:1,iter:40,depth:.0015,spread:.04,sweeps:30,steps:24,friction:.3,repose:2,settled:1},
+ view:{mesh:512,height:1,mode:0,color:'#c9d6e3'}};
+const UI=[
+ ['image','Image',[['res','Resolution',[128,256,512,1024,2048]],['base','Base height',0,.5,.01]]],
+ ['noise','Noise',[['scale','Scale',1,16,.1],['oct','Octaves',1,11,1],['rough','Roughness',0,1,.01],['lac','Lacunarity',1.5,3,.01],['amp','Amplitude',0,1,.005],['seed','Seed',0,100,1]]],
+ ['snow','Snow',[['iter','Iterations',0,200,1],['depth','Snow depth',0,.005,.0001],['spread','Diffusion',0,.06,.001],['sweeps','Settle iterations',0,60,1],['steps','Flow steps',1,128,1],['repose','Repose angle',0,90,1],['settled','Settled',0,1,.01]]],
+ ['view','Viewport',[['mesh','Mesh detail',[256,512,1024]],['height','Height scale',.1,3,.05],['mode','Color',['Uniform','Texture value']],['color','Uniform color','color']]]];
+
+const quad=`#version 300 es
+void main(){gl_Position=vec4(vec2(gl_VertexID%2,gl_VertexID/2)*4.-1.,0,1);}`;
+const head=`#version 300 es
+precision highp float;precision highp int;precision highp sampler2D;
+uniform sampler2D T;out vec4 o;`;
+
+function prog(vs,fs){
+ const p=gl.createProgram();
+ for(const[t,s]of[[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){
+  const h=gl.createShader(t);gl.shaderSource(h,s);gl.compileShader(h);
+  if(!gl.getShaderParameter(h,gl.COMPILE_STATUS)){st.textContent=gl.getShaderInfoLog(h);throw 0}
+  gl.attachShader(p,h)}
+ gl.linkProgram(p);
+ const u={};p.u=n=>n in u?u[n]:u[n]=gl.getUniformLocation(p,n);
+ return p}
+
+const fill=prog(quad,head+`uniform float v;void main(){o=vec4(v);}`);
+const noise=prog(quad,head+`
+uniform float res,scale,rough,lac,amp;uniform int oct,seed;
+vec2 grad(ivec2 p,int s){
+ uint h=uint(p.x)*1597334677u^uint(p.y)*3812015801u^uint(s)*2654435769u;
+ h=(h^(h>>16))*2246822519u;h^=h>>13;
+ float a=float(h)*1.4629181e-9;return vec2(cos(a),sin(a));}
+float perlin(vec2 p,int s){
+ ivec2 i=ivec2(floor(p));vec2 f=fract(p),w=f*f*f*(f*(f*6.-15.)+10.);
+ float a=dot(grad(i,s),f),b=dot(grad(i+ivec2(1,0),s),f-vec2(1,0));
+ float c=dot(grad(i+ivec2(0,1),s),f-vec2(0,1)),d=dot(grad(i+1,s),f-1.);
+ return mix(mix(a,b,w.x),mix(c,d,w.x),w.y)*1.414;}
+void main(){
+ vec2 uv=gl_FragCoord.xy/res;float sum=0.,g=1.,norm=0.,f=scale;
+ for(int k=0;k<oct;k++){
+  if(f>res*.5)break;
+  sum+=g*perlin(uv*f,seed*31+k);norm+=g;g*=rough;f*=lac;}
+ o=vec4(texelFetch(T,ivec2(gl_FragCoord.xy),0).r+amp*(.5+.5*sum/max(norm,1e-6)));}`);
+
+// One axis of a Gaussian with variance v (texels^2). Snow depth is added on the last axis.
+const blur=prog(quad,head+`
+uniform ivec2 dir;uniform float v,add;uniform sampler2D R;uniform int last;
+void main(){
+ ivec2 p=ivec2(gl_FragCoord.xy),m=textureSize(T,0)-1;
+ float c=texelFetch(T,p,0).r,s=c,n=1.;
+ if(v<=.5){
+  s=c+.5*v*(texelFetch(T,clamp(p+dir,ivec2(0),m),0).r+texelFetch(T,clamp(p-dir,ivec2(0),m),0).r-2.*c);
+ }else{
+  int R=int(ceil(3.*sqrt(v)));
+  for(int i=1;i<=R;i++){
+   float w=exp(-float(i*i)/(2.*v));
+   s+=w*(texelFetch(T,clamp(p+dir*i,ivec2(0),m),0).r+texelFetch(T,clamp(p-dir*i,ivec2(0),m),0).r);n+=2.*w;}
+  s/=n;}
+ o=vec4(dir.y==1?max(s+add,texelFetch(R,p,0).r):s+add);}`);
+
+// Settle: each pixel's loose snow rides downhill as a parcel. Only the deposits are blended (16-bit float,
+// blendable on every WebGL2 device); heights stay 32-bit. Loose mass = half the excess drop to the steepest neighbour.
+const com=`
+precision highp float;precision highp int;precision highp sampler2D;
+uniform sampler2D T,R;uniform int n,sweep,stride;uniform float repose,settled;
+float S(ivec2 p){return texelFetch(T,clamp(p,ivec2(0),ivec2(n-1)),0).r;}
+float snow(ivec2 p){return max(S(p)-texelFetch(R,p,0).r,0.);}
+// Steepest of 8 neighbours: returns the drop (0 if none is lower), its pixel q and distance l.
+float low(ivec2 p,out ivec2 q,out float l){
+ float h=S(p),best=0.,drop=0.;q=p;l=0.;
+ for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
+  ivec2 r=p+ivec2(i,j)*stride;
+  if(r==p||any(lessThan(r,ivec2(0)))||any(greaterThanEqual(r,ivec2(n))))continue;
+  float len=length(vec2(r-p))/float(n),d=h-S(r);
+  if(d/len>best){best=d/len;drop=d;q=r;l=len;}}
+ return drop;}
+float carried(ivec2 p){
+ uint h=uint(p.y*n+p.x)*1597334677u^uint(sweep+1)*3812015801u;
+ h=(h^(h>>16))*2246822519u;h^=h>>13;
+ if(float(h>>8)/16777216.>=settled)return 0.;
+ ivec2 q;float l,d=low(p,q,l);
+ return min(snow(p),.125*max(d-tan(repose)*l,0.));}
+`;
+const flow=prog(`#version 300 es${com}
+flat out float mass;
+void main(){
+ ivec2 p=ivec2(gl_VertexID%n,gl_VertexID/n),q;
+ mass=carried(p);
+ // One pixel per substep. At most 8 donors x 1/8 excess: a receiver cannot rise above its highest donor.
+ float l;
+ if(mass>0.){low(p,q,l);p=q;}
+ gl_Position=vec4((vec2(p)+.5)/float(n)*2.-1.,0,1);gl_PointSize=1.;}`,
+`#version 300 es
+precision highp float;flat in float mass;out vec4 o;void main(){o=vec4(mass);}`);
+const apply=prog(quad,`#version 300 es${com}
+uniform sampler2D D;out vec4 o;
+void main(){ivec2 p=ivec2(gl_FragCoord.xy);o=vec4(max(S(p)-carried(p)+texelFetch(D,p,0).r,texelFetch(R,p,0).r));}`);
+const hf=`uniform sampler2D T;
+float H(vec2 uv){
+ ivec2 m=textureSize(T,0)-1;vec2 p=clamp(uv,0.,1.)*vec2(m),f=fract(p);ivec2 i=ivec2(p),j=min(i+1,m);
+ return mix(mix(texelFetch(T,i,0).r,texelFetch(T,ivec2(j.x,i.y),0).r,f.x),
+            mix(texelFetch(T,ivec2(i.x,j.y),0).r,texelFetch(T,j,0).r,f.x),f.y);}`;
+const mesh=prog(`#version 300 es
+precision highp float;precision highp sampler2D;
+uniform mat4 M;uniform int n;uniform float hs;out vec2 uv;
+${hf}
+void main(){
+ uv=vec2(gl_VertexID%n,gl_VertexID/n)/float(n-1);
+ gl_Position=M*vec4(uv.x-.5,H(uv)*hs,uv.y-.5,1);}`,
+`#version 300 es
+precision highp float;precision highp sampler2D;
+in vec2 uv;out vec4 o;uniform float hs,lo,hi;uniform int mode;uniform vec3 col;
+${hf}
+void main(){
+ vec2 e=1./vec2(textureSize(T,0)-1);
+ vec2 a=max(uv-vec2(e.x,0),0.),b=min(uv+vec2(e.x,0),1.),c=max(uv-vec2(0,e.y),0.),d=min(uv+vec2(0,e.y),1.);
+ vec3 N=normalize(vec3(-(H(b)-H(a))*hs/(b.x-a.x),1,-(H(d)-H(c))*hs/(d.y-c.y)));
+ float sun=max(dot(N,normalize(vec3(-.6,.65,.45))),0.);
+ vec3 base=mode==0?col:vec3(.08+.9*clamp((H(uv)-lo)/max(hi-lo,1e-6),0.,1.));
+ o=vec4(base*(vec3(.22,.27,.36)*(.5+.5*N.y)+vec3(1.,.95,.86)*sun*.85),1);}`);
+
+let res,src,nz,sa,sb,sd,out,job,lo=0,hi=1,dirty=true,meshN=0,count=0,need='image';
+const ib=gl.createBuffer();
+function target(n,fmt=gl.R32F){
+ const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);
+ gl.texStorage2D(gl.TEXTURE_2D,1,fmt,n,n);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+ const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);
+ gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);
+ return{t,f}}
+function pass(p,input,output,set){
+ gl.useProgram(p);gl.bindFramebuffer(gl.FRAMEBUFFER,output.f);gl.viewport(0,0,res,res);gl.disable(gl.DEPTH_TEST);
+ gl.bindTexture(gl.TEXTURE_2D,input?input.t:null);if(set)set();gl.drawArrays(gl.TRIANGLES,0,3)}
+
+function runImage(){
+ if(res!==P.image.res){
+  for(const x of[src,nz,sa,sb,sd])if(x){gl.deleteTexture(x.t);gl.deleteFramebuffer(x.f)}
+  res=P.image.res;[src,nz,sa,sb]=[0,0,0,0].map(()=>target(res));sd=target(res,gl.R16F)}
+ pass(fill,null,src,()=>gl.uniform1f(fill.u('v'),P.image.base))}
+function runNoise(){
+ const q=P.noise;
+ if(!q.on){out=src;return}
+ pass(noise,src,nz,()=>{
+  for(const k of['scale','rough','lac','amp'])gl.uniform1f(noise.u(k),q[k]);
+  gl.uniform1f(noise.u('res'),res);gl.uniform1i(noise.u('oct'),q.oct);gl.uniform1i(noise.u('seed'),q.seed)});
+ out=nz}
+// Diffusion: sigma^2 = spread^2 * total depth, so each iteration contributes spread^2 * depth.
+function startSnow(){
+ const q=P.snow,input=P.noise.on?nz:src;out=input;job=null;
+ if(!q.on||!q.iter){stats();return}
+ const v=q.spread*q.spread*q.depth*res*res,sub=Math.max(1,Math.ceil(v/64));
+ job={input,i:0,k:0,s:0,sub,v:v/sub}}
+function settle(k){
+ const q=P.snow;
+ const set=(p,s)=>()=>{
+  gl.uniform1i(p.u('R'),1);gl.uniform1i(p.u('D'),2);gl.uniform1i(p.u('n'),res);gl.uniform1i(p.u('sweep'),k*q.steps+s);gl.uniform1i(p.u('stride'),1<<Math.floor((q.steps-1-s)*5/q.steps));
+  gl.uniform1f(p.u('repose'),Math.min(q.repose,89.5)*Math.PI/180);gl.uniform1f(p.u('settled'),q.settled);};
+ for(let s=0;s<q.steps;s++){
+ gl.useProgram(flow);gl.bindFramebuffer(gl.FRAMEBUFFER,sd.f);gl.viewport(0,0,res,res);gl.disable(gl.DEPTH_TEST);
+ gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.bindTexture(gl.TEXTURE_2D,sa.t);set(flow,s)();
+ gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);gl.drawArrays(gl.POINTS,0,res*res);gl.disable(gl.BLEND);
+ gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,sd.t);gl.activeTexture(gl.TEXTURE0);
+ pass(apply,sa,sb,set(apply,s));[sa,sb]=[sb,sa]}}
+function stepSnow(){
+ const q=P.snow,taps=2*Math.ceil(6*Math.sqrt(job.v))+3,settling=job.i>=q.iter;
+ gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,job.input.t);gl.activeTexture(gl.TEXTURE0);
+ let budget=Math.max(1,Math.floor(6e7/(res*res*(settling?q.steps*40:taps))));
+ if(settling)while(budget--&&job.s<q.sweeps)settle(job.s++);
+ else while(budget--&&job.i<q.iter){
+  const from=job.i||job.k?sa:job.input,last=job.k===job.sub-1;
+  pass(blur,from,sb,()=>{gl.uniform2i(blur.u('dir'),1,0);gl.uniform1f(blur.u('v'),job.v);gl.uniform1f(blur.u('add'),0);gl.uniform1i(blur.u('R'),1);gl.uniform1i(blur.u('last'),0)});
+  pass(blur,sb,sa,()=>{gl.uniform2i(blur.u('dir'),0,1);gl.uniform1f(blur.u('v'),job.v);gl.uniform1f(blur.u('add'),last?q.depth:0);gl.uniform1i(blur.u('last'),+last)});
+  if(++job.k===job.sub){job.k=0;job.i++}}
+ out=sa;dirty=true;
+ st.textContent=settling?`Settle ${job.s} of ${q.sweeps}`:`Snow ${job.i} of ${q.iter}`;
+ if(job.i>=q.iter&&job.s>=q.sweeps){job=null;stats()}}
+function stats(){
+ const px=new Float32Array(res*res*4);gl.bindFramebuffer(gl.FRAMEBUFFER,out.f);
+ gl.readPixels(0,0,res,res,gl.RGBA,gl.FLOAT,px);
+ lo=Infinity;hi=-Infinity;for(let i=0;i<px.length;i+=4){const h=px[i];if(h<lo)lo=h;if(h>hi)hi=h}
+ const s=P.snow,D=s.on?s.iter*s.depth:0;
+ st.textContent=`Height ${lo.toFixed(3)} to ${hi.toFixed(3)}, snow ${D.toFixed(3)}, blur ${(s.spread*Math.sqrt(D)*res).toFixed(1)} px`;
+ dirty=true}
+
+function buildMesh(n){
+ meshN=n;const a=new Uint32Array((n-1)*(n-1)*6);let k=0;
+ for(let y=0;y<n-1;y++)for(let x=0;x<n-1;x++){const i=y*n+x;a.set([i,i+n,i+1,i+1,i+n,i+n+1],k);k+=6}
+ gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,a,gl.STATIC_DRAW);count=k}
+
+let yaw=.6,pitch=.65,dist=1.7;
+function draw(){
+ const d=Math.min(devicePixelRatio||1,2),w=cv.clientWidth*d|0,h=cv.clientHeight*d|0;
+ if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h}
+ const n=Math.min(res,P.view.mesh);if(n!==meshN)buildMesh(n);
+ const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
+ const f=2.4,asp=w/h,fx=f/Math.max(asp,1),fy=fx*asp,t=(lo+hi)*.5*P.view.height;
+ const near=.02,far=20,A=(far+near)/(near-far),B=2*far*near/(near-far);
+ // view rows (right, up, back), then perspective
+ const R=[cy,0,-sy],U=[-sy*sp,cp,-cy*sp],Z=[sy*cp,sp,cy*cp];
+ const tx=-R[1]*t,ty=-U[1]*t,tz=-Z[1]*t-dist;
+ const M=[];for(let c=0;c<3;c++)M.push(fx*R[c],fy*U[c],A*Z[c],-Z[c]);
+ M.push(fx*tx,fy*ty,A*tz+B,-tz);
+ gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,w,h);gl.enable(gl.DEPTH_TEST);
+ gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ gl.useProgram(mesh);gl.bindTexture(gl.TEXTURE_2D,out.t);
+ gl.uniformMatrix4fv(mesh.u('M'),false,M);gl.uniform1i(mesh.u('n'),n);
+ gl.uniform1f(mesh.u('hs'),P.view.height);gl.uniform1f(mesh.u('lo'),lo);gl.uniform1f(mesh.u('hi'),hi);
+ gl.uniform1i(mesh.u('mode'),P.view.mode);
+ const c=parseInt(P.view.color.slice(1),16);gl.uniform3f(mesh.u('col'),(c>>16)/255,(c>>8&255)/255,(c&255)/255);
+ gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,0)}
+
+const rank={image:3,noise:2,snow:1};
+for(const[id,title,list]of UI){
+ const s=document.createElement('section'),h=document.createElement('h2');h.textContent=title;s.append(h);
+ const changed=()=>{if(id==='view')dirty=true;else if(!need||rank[id]>rank[need])need=id};
+ if('on'in P[id]){const b=document.createElement('input');b.type='checkbox';b.checked=true;b.setAttribute('aria-label','Enable '+title);
+  b.onchange=()=>{P[id].on=+b.checked;changed()};h.append(b)}
+ for(const[key,name,a,max,step]of list){
+  const l=document.createElement('label'),o=document.createElement('output');let e;
+  if(Array.isArray(a)){e=document.createElement('select');a.forEach((x,i)=>e.add(new Option(x,typeof x==='number'?x:i)));e.value=P[id][key]}
+  else{e=document.createElement('input');if(a==='color')e.type='color';else{e.type='range';e.min=a;e.max=max;e.step=step}e.value=P[id][key];if(a!=='color')o.textContent=P[id][key]}
+  e.oninput=()=>{P[id][key]=a==='color'?e.value:+e.value;if(e.type==='range')o.textContent=e.value;changed()};
+  l.append(name,e,o);s.append(l)}
+ document.getElementById('ui').append(s)}
+
+const pts=new Map();
+cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);pts.set(e.pointerId,e)};
+cv.onpointerup=cv.onpointercancel=e=>pts.delete(e.pointerId);
+cv.onpointermove=e=>{
+ const p=pts.get(e.pointerId);if(!p)return;
+ if(pts.size===1){yaw-=(e.clientX-p.clientX)*.008;pitch=Math.min(1.55,Math.max(.08,pitch+(e.clientY-p.clientY)*.008))}
+ else{const q=[...pts].find(([k])=>k!==e.pointerId)[1],D=a=>Math.hypot(a.clientX-q.clientX,a.clientY-q.clientY);
+  dist=Math.min(5,Math.max(.4,dist*D(p)/Math.max(D(e),1)))}
+ pts.set(e.pointerId,e);dirty=true};
+cv.addEventListener('wheel',e=>{e.preventDefault();dist=Math.min(5,Math.max(.4,dist*Math.exp(e.deltaY*.001)));dirty=true},{passive:false});
+new ResizeObserver(()=>dirty=true).observe(cv);
+
+function frame(){
+ if(need){
+  if(need==='image')runImage();
+  if(need!=='snow')runNoise();
+  startSnow();if(job&&need!=='snow')stats();
+  need=null;dirty=true}
+ if(job)stepSnow();
+ if(dirty){dirty=false;draw()}
+ requestAnimationFrame(frame)}
+frame();
+</script>
