@@ -1,0 +1,54 @@
+name: Deploy Terrain Passes artifact to GitHub Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Successful Terrain-Passes build run ID"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-terrain
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download build artifact from private source repository
+        uses: actions/download-artifact@v4
+        with:
+          name: terrain-dist
+          repository: for-development-work/Terrain-Passes
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          path: dist
+
+      - name: Assemble Pages site under /terrain/
+        run: |
+          set -euo pipefail
+          mkdir -p public-site/terrain
+          cp -a dist/. public-site/terrain/
+          touch public-site/.nojekyll
+          test -f public-site/terrain/index.html
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public-site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
