@@ -30,7 +30,7 @@ jobs:
       - name: Check out requested Terrain-Passes source commit
         uses: actions/checkout@v4
         with:
-          repository: for-development-work/Terrain-Passes
+          repository: ai-dev-works/Terrain-Passes
           ref: ${{ inputs.source_commit }}
           token: ${{ secrets.SOURCE_REPO_TOKEN }}
           path: source
