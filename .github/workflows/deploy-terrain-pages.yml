@@ -1,15 +1,15 @@
-name: Deploy Terrain Passes artifact to GitHub Pages
+name: Build and deploy Terrain Passes to GitHub Pages
 
 on:
   workflow_dispatch:
     inputs:
-      source_run_id:
-        description: "Successful Terrain-Passes build run ID"
+      source_commit:
+        description: "Terrain-Passes commit SHA to publish"
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
   pages: write
   id-token: write
 
@@ -27,34 +27,36 @@ jobs:
       - name: Check out Pages repository
         uses: actions/checkout@v4
 
-      - name: Remove previously committed generated site files
-        run: |
-          set -euo pipefail
-          if [ -d terrain ]; then
-            rm -rf terrain
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add -A terrain
-            git commit -m "Stop tracking generated Terrain Passes site files"
-            git push
-          else
-            echo "No committed terrain/ directory to remove."
-          fi
-
-      - name: Download build artifact from private source repository
-        uses: actions/download-artifact@v4
+      - name: Check out requested Terrain-Passes source commit
+        uses: actions/checkout@v4
         with:
-          name: terrain-dist
           repository: for-development-work/Terrain-Passes
-          run-id: ${{ inputs.source_run_id }}
-          github-token: ${{ secrets.SOURCE_REPO_TOKEN }}
-          path: dist
+          ref: ${{ inputs.source_commit }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          path: source
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: source/package-lock.json
+
+      - name: Install Terrain-Passes dependencies
+        working-directory: source
+        run: npm ci --no-audit --no-fund
+
+      - name: Build Terrain-Passes for /terrain/
+        working-directory: source
+        env:
+          VITE_BASE_PATH: /terrain/
+        run: npm run build
 
       - name: Assemble Pages site under /terrain/
         run: |
           set -euo pipefail
           mkdir -p public-site/terrain
-          cp -a dist/. public-site/terrain/
+          cp -a source/dist/. public-site/terrain/
           touch public-site/.nojekyll
           test -f public-site/terrain/index.html
 
